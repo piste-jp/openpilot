@@ -80,3 +80,19 @@ python rarebits.py /tmp/logs18f 25 100 6
 Lists every bit that changed at most 6 times between 25 s and 100 s, with the times and the DBC signal
 it belongs to. Doing one action every few seconds while parked (lights, A/C, rear defogger, hazards,
 doors) makes each action show up as a group of bits flipping at the same time.
+
+## Check whether the radar can be silenced over UDS
+
+```sh
+# on the device, car parked, ignition on
+tmux kill-session -t comma   # stop openpilot, the script talks to the panda directly
+PYTHONPATH=/data/openpilot /usr/local/venv/bin/python radar_disable.py
+sudo reboot                  # brings openpilot back
+```
+
+Asks the radar (`0x764`) for an extended session and then for communication control, keeps the session
+alive with Tester Present for `--hold` seconds, and prints the CAN IDs that stopped. Those are the
+messages openpilot would have to send for longitudinal control. It then stops Tester Present to see
+whether the radar returns on its own, and releases it explicitly either way. AEB and MRCC are off
+while the radar is silent, and other ECUs may store communication DTCs
+(`tools/scripts/car/clear_dtc.py` clears them). The result is also saved as JSON under `/data/tmp`.
