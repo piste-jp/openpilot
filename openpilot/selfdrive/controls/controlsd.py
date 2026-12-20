@@ -28,6 +28,9 @@ LaneChangeDirection = log.LaneChangeDirection
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
+# same horizon as the end of longitudinalPlan.speeds, which the target was read from before
+MAZDA_VC_HORIZON = 2.5  # s
+
 
 class Controls:
   def __init__(self) -> None:
@@ -162,9 +165,11 @@ class Controls:
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
     CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
 
-    # Mazda velocity_control_mode: surface plannerd's 2.5 s horizon target for carcontroller.
-    plan_speeds = self.sm['longitudinalPlan'].speeds
-    CC.mazda.planTargetKph = float(plan_speeds[-1] * CV.MS_TO_KPH) if len(plan_speeds) else 0.0
+    # Mazda velocity_control_mode: the speed plannerd's accel target leads to, for carcontroller.
+    # aTarget also carries the model's own speed choice and the curve slowdown, speeds only follows leads.
+    long_plan = self.sm['longitudinalPlan']
+    if len(long_plan.speeds):
+      CC.mazda.planTargetKph = float(max(CS.vEgo + long_plan.aTarget * MAZDA_VC_HORIZON, 0.0) * CV.MS_TO_KPH)
 
     hudControl = CC.hudControl
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
