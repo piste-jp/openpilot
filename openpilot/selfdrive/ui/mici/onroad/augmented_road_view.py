@@ -258,8 +258,12 @@ class AugmentedRoadView(CameraView):
     # Render the base camera view
     super()._render(self._content_rect)
 
+    # Mazda CTS mode: the stock system drives and openpilot stays out, only show the camera and alerts
+    stock_cts = ui_state.received_since_started("carState") and ui_state.sm["carState"].mazda.ctsMode
+
     # Draw all UI overlays
-    self._model_renderer.render(self._content_rect)
+    if not stock_cts:
+      self._model_renderer.render(self._content_rect)
 
     # Fade out bottom of overlays for looks
     rl.draw_texture_ex(self._fade_texture, rl.Vector2(self._content_rect.x, self._content_rect.y), 0.0, 1.0, rl.WHITE)
@@ -274,9 +278,10 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer.set_wheel_critical_icon(warning and event not in DM_ALERTS)
     self._driver_state_renderer.set_warning(warning and event in DM_ALERTS and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm))
     self._alert_renderer.render(self._content_rect)
-    self._hud_renderer.render(self._content_rect)
+    if not stock_cts:
+      self._hud_renderer.render(self._content_rect)
 
-    self._confidence_ball.set_hidden(show_navigation or (alert_to_render is not None and not not_animating_out))
+    self._confidence_ball.set_hidden(show_navigation or stock_cts or (alert_to_render is not None and not not_animating_out))
     self._confidence_ball.render(self._content_rect)
 
     # Draw fake rounded border
@@ -285,7 +290,7 @@ class AugmentedRoadView(CameraView):
     # End clipping region
     rl.end_scissor_mode()
 
-    self._render_left_panel(show_navigation)
+    self._render_left_panel(show_navigation, stock_cts)
 
     # Custom UI extension point - add custom overlays here
     # Use self._content_rect for positioning within camera bounds
@@ -306,7 +311,7 @@ class AugmentedRoadView(CameraView):
     self._offroad_label.render(rl.Rectangle(rect.x, y, rect.width, label_h))
     self._offroad_sublabel.render(rl.Rectangle(rect.x, y + label_h + gap, rect.width, sub_h))
 
-  def _render_left_panel(self, show_navigation: bool):
+  def _render_left_panel(self, show_navigation: bool, stock_cts: bool = False):
     # DMoji, longitudinal indicator, and steering wheel are centered in the black side panel on the left,
     # or in a column along the left edge of the camera when navigation takes the side panel
     left_rect = rl.Rectangle(self._rect.x, self._rect.y, SIDE_PANEL_WIDTH, self._rect.height)
@@ -314,17 +319,18 @@ class AugmentedRoadView(CameraView):
       left_rect = rl.Rectangle(self._content_rect.x, self._content_rect.y, LEFT_COLUMN_WIDTH, self._content_rect.height)
 
     # Grey out DMoji when disengaged unless AlwaysOnDM is enabled. In the side panel nothing overlaps it, otherwise it hides under the set speed
-    self._driver_state_renderer.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
+    self._driver_state_renderer.set_should_draw(not stock_cts and (not show_navigation or not self._hud_renderer.drawing_top_icons()))
     self._driver_state_renderer.set_dimmed(1.0 if not ui_state.started else 0.0 if ui_state.always_on_dm else self._status.weight(UIStatus.DISENGAGED))
     self._driver_state_renderer.set_show_under_alerts(not show_navigation)
     # the 52px cone is centered 36px from the top left
     dm_size = self._driver_state_renderer.rect.width
     self._driver_state_renderer.set_position(left_rect.x + (left_rect.width - dm_size) / 2, left_rect.y + 36 - dm_size / 2)
     self._driver_state_renderer.render()
-    self._long_indicator.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
+    self._long_indicator.set_should_draw(not stock_cts and (not show_navigation or not self._hud_renderer.drawing_top_icons()))
     self._long_indicator.set_has_lead(ui_state.started and self._model_renderer.has_lead)
     self._long_indicator.render(left_rect)
-    self._hud_renderer.render_steering_wheel(left_rect)
+    if not stock_cts:
+      self._hud_renderer.render_steering_wheel(left_rect)
 
   def close(self):
     self._navigation.close()
