@@ -84,15 +84,22 @@ doors) makes each action show up as a group of bits flipping at the same time.
 ## Check whether the radar can be silenced over UDS
 
 ```sh
-# on the device, car parked, ignition on
+# on the device: car parked, MRCC off, ignition on for at least a minute
 tmux kill-session -t comma   # stop openpilot, the script talks to the panda directly
 PYTHONPATH=/data/openpilot /usr/local/venv/bin/python radar_disable.py
 sudo reboot                  # brings openpilot back
 ```
 
-Asks the radar (`0x764`) for an extended session and then for communication control, keeps the session
-alive with Tester Present for `--hold` seconds, and prints the CAN IDs that stopped. Those are the
-messages openpilot would have to send for longitudinal control. It then stops Tester Present to see
-whether the radar returns on its own, and releases it explicitly either way. AEB and MRCC are off
-while the radar is silent, and other ECUs may store communication DTCs
-(`tools/scripts/car/clear_dtc.py` clears them). The result is also saved as JSON under `/data/tmp`.
+Puts the radar (`0x764`) into the programming session, keeps it there with Tester Present for
+`--hold` seconds, and prints the CAN IDs that stopped. Those are the messages openpilot would have to
+send for longitudinal control. It then stops Tester Present to see whether the radar returns on its
+own, and asks for the default session only if it does not. The script sends nothing unless the car
+stands still with the cruise not engaged. Wait a minute after ignition on: the camera checks the radar
+while it boots and is reported to latch a fault if the radar goes quiet then.
+
+`--method comm-control` tries UDS communication control (service `0x28`) instead. The 2022 wagon's
+radar answers that with "service not supported".
+
+AEB and MRCC are off while the radar is silent, and other ECUs may store communication DTCs
+(`tools/scripts/car/clear_dtc.py` clears them). The result is also saved as JSON under
+`/data/media/0`, which survives the reboot.

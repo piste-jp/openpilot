@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Check whether UDS communication control silences the radar, and which CAN IDs stop with it.
+"""Check whether the radar can be silenced over UDS, and which CAN IDs stop with it.
 
-Run on the device with the car parked, ignition on and openpilot stopped. THIS DISABLES AEB AND MRCC
-while the radar is silent. The radar is released again before the script exits.
+Two methods: holding the radar in the programming session (default), or communication control.
+Run on the device with the car parked, MRCC off, ignition on for at least a minute and openpilot
+stopped. THIS DISABLES AEB AND MRCC while the radar is silent. The radar is released again before
+the script exits.
 """
 import argparse
 import json
@@ -13,6 +15,8 @@ from collections import Counter
 from subprocess import CalledProcessError, check_output
 
 TESTER_PRESENT = b"\x3e\x00"
+TESTER_PRESENT_QUIET = b"\x3e\x80"  # no response requested
+PROGRAMMING_SESSION = b"\x10\x02"
 EXTENDED_SESSION = b"\x10\x03"
 DEFAULT_SESSION = b"\x10\x01"
 # communication control of normal messages: (name, request)
@@ -25,7 +29,10 @@ NRC = {0x10: "general reject", 0x11: "service not supported", 0x12: "sub-functio
        0x7f: "service not supported in active session"}
 
 CRZ_INFO = 0x21b
+CRZ_CTRL = 0x21c
+ENGINE_DATA = 0x202
 TESTER_PRESENT_INTERVAL = 2.  # s, well inside the usual 5 s session timeout
+TESTER_PRESENT_QUIET_INTERVAL = 0.5  # s, in the programming session
 HEARTBEAT_INTERVAL = 0.5  # s, the panda leaves its safety mode without it
 SETTLE_TIME = 0.5  # s, between a positive response and the start of a measurement
 MIN_RATE = 0.5  # Hz, slower messages can't be judged in a short window
@@ -56,6 +63,7 @@ class Tester:
     self.tx_addr = addr
     self.rx_addr = addr + 8
     self.counts: Counter | None = None
+    self.last: dict[int, bytes] = {}
     self.responses: list[bytes] = []
     self.last_heartbeat = 0.
 
@@ -75,16 +83,21 @@ class Tester:
           # single frames only, all the responses used here fit in one
           if len(dat) and dat[0] >> 4 == 0 and 0 < dat[0] <= len(dat) - 1:
             self.responses.append(bytes(dat[1:1 + dat[0]]))
-        elif self.counts is not None:
-          self.counts[addr] += 1
+        else:
+          self.last[addr] = bytes(dat)
+          if self.counts is not None:
+            self.counts[addr] += 1
       if until_response and self.responses:
         return
       if not msgs:
         time.sleep(0.002)
 
+  def send(self, req: bytes) -> None:
+    self.panda.can_send(self.tx_addr, (bytes([len(req)]) + req).ljust(8, b"\x00"), self.bus)
+
   def request(self, req: bytes, timeout: float = 1.) -> bytes | None:
     self.responses.clear()
-    self.panda.can_send(self.tx_addr, (bytes([len(req)]) + req).ljust(8, b"\x00"), self.bus)
+    self.send(req)
     end = time.monotonic() + timeout
     while time.monotonic() < end:
       self.pump(end - time.monotonic(), until_response=True)
@@ -96,13 +109,16 @@ class Tester:
           return resp
     return None
 
-  def measure(self, duration: float, keep_session: bool = False) -> tuple[dict[int, float], list[str]]:
+  def measure(self, duration: float, keep_session: bool = False, quiet: bool = False) -> tuple[dict[int, float], list[str]]:
     """Message rate in Hz per CAN ID. With keep_session, Tester Present is sent throughout."""
     self.counts = Counter()
     presents = []
     start = time.monotonic()
     while (left := duration - (time.monotonic() - start)) > 0:
-      if keep_session:
+      if keep_session and quiet:
+        self.send(TESTER_PRESENT_QUIET)
+        self.pump(min(left, TESTER_PRESENT_QUIET_INTERVAL))
+      elif keep_session:
         presents.append(describe(self.request(TESTER_PRESENT, timeout=0.5)))
         self.pump(min(left, TESTER_PRESENT_INTERVAL - 0.5))
       else:
@@ -130,9 +146,10 @@ def print_rates(title: str, addrs, names, columns: list[tuple[str, dict[int, flo
     print(f"  {hex(addr):<7}{names.get(addr, ''):<22}" + "".join(f"{rates.get(addr, 0.):>9.1f} Hz" for _, rates in columns))
 
 
-def release(tester: Tester, result: dict, baseline: dict[int, float], step) -> None:
+def release(tester: Tester, result: dict, baseline: dict[int, float], step, programming: bool) -> None:
   """Give the radar back, also after Ctrl-C. Reports whether it returns once Tester Present stops."""
-  stopped = [int(a, 16) for a in result.get("stopped", [])]
+  # after Ctrl-C during the hold nothing was judged yet, expect at least CRZ_INFO back
+  stopped = [int(a, 16) for a in result.get("stopped", [hex(CRZ_INFO)] if "disabled_by" in result else [])]
 
   def missing(rates: dict[int, float]) -> list[str]:
     return [hex(a) for a in stopped if rates.get(a, 0.) < 0.5 * baseline[a]]
@@ -144,7 +161,12 @@ def release(tester: Tester, result: dict, baseline: dict[int, float], step) -> N
     result["back_after_session_timeout"] = not missing(after)
     print(f"messages back after the session timed out: {'yes' if result['back_after_session_timeout'] else 'no'}")
 
-  step("enable communication", tester.request(ENABLE_REQUEST))
+  if programming:
+    # the radar is reported to fault when asked for the default session, only do it if it stays silent
+    if result.get("back_after_session_timeout", True):
+      return
+  else:
+    step("enable communication", tester.request(ENABLE_REQUEST))
   step("default session", tester.request(DEFAULT_SESSION))
 
   if stopped:
@@ -158,7 +180,7 @@ def release(tester: Tester, result: dict, baseline: dict[int, float], step) -> N
 
 
 def run(tester: Tester, args, names: dict[int, str]) -> dict:
-  result: dict = {"addr": hex(args.addr), "bus": args.bus, "steps": []}
+  result: dict = {"addr": hex(args.addr), "bus": args.bus, "method": args.method, "steps": []}
 
   def step(name: str, resp: bytes | None) -> bool:
     print(f"{name}: {describe(resp)}")
@@ -173,26 +195,37 @@ def run(tester: Tester, args, names: dict[int, str]) -> dict:
     result["outcome"] = "no CRZ_INFO"
     return result
 
+  # the radar must only be silenced at a standstill with the stock cruise not engaged
+  speed = int.from_bytes(tester.last.get(ENGINE_DATA, b"\xff" * 8)[2:4], "big") * 0.01  # kph
+  cruise_active = bool(tester.last.get(CRZ_CTRL, b"\xff")[0] & 0x8)
+  result.update(speed_kph=round(speed, 2), cruise_active=cruise_active)
+  if speed > 0. or cruise_active:
+    print(f"not safe to start: speed {speed:.1f} kph, cruise {'active' if cruise_active else 'not active'}")
+    result["outcome"] = "car moving or cruise active"
+    return result
+
   if not step("tester present", tester.request(TESTER_PRESENT)):
     result["outcome"] = "radar does not answer"
     return result
-  if not step("extended session", tester.request(EXTENDED_SESSION)):
+
+  programming = args.method == "programming"
+  if not programming and not step("extended session", tester.request(EXTENDED_SESSION)):
     result["outcome"] = "extended session refused"
     return result
 
   disabled_by = None
   try:
-    for name, req in DISABLE_REQUESTS:
+    for name, req in [("programming session", PROGRAMMING_SESSION)] if programming else DISABLE_REQUESTS:
       if step(name, tester.request(req)):
-        disabled_by = name
+        disabled_by = result["disabled_by"] = name
         break
     if disabled_by is None:
-      result["outcome"] = "communication control refused"
+      result["outcome"] = f"{'programming session' if programming else 'communication control'} refused"
       return result
 
     tester.pump(SETTLE_TIME)
     print(f"holding the session for {args.hold:.0f} s, watch the instrument cluster ...")
-    held, presents = tester.measure(args.hold, keep_session=True)
+    held, presents = tester.measure(args.hold, keep_session=True, quiet=programming)
     result["held"] = {hex(a): round(r, 2) for a, r in held.items()}
     result["tester_present_while_held"] = dict(Counter(presents))
 
@@ -200,16 +233,17 @@ def run(tester: Tester, args, names: dict[int, str]) -> dict:
     stopped = {a for a in judged if held.get(a, 0.) < STOPPED_RATIO * baseline[a]}
     changed = {a for a in judged - stopped if baseline[a] >= MIN_CHANGED_RATE and abs(held.get(a, 0.) - baseline[a]) > 0.2 * baseline[a]}
     appeared = {a for a, r in held.items() if r >= MIN_RATE and a not in baseline}
-    result.update(disabled_by=disabled_by, stopped=[hex(a) for a in sorted(stopped)],
+    result.update(stopped=[hex(a) for a in sorted(stopped)],
                   changed=[hex(a) for a in sorted(changed)], appeared=[hex(a) for a in sorted(appeared)])
 
     columns = [("before", baseline), ("silenced", held)]
     print_rates("stopped", stopped, names, columns)
     print_rates("rate changed by more than 20 %", changed, names, columns)
     print_rates("new", appeared, names, columns)
-    print(f"\ntester present while silenced: {dict(Counter(presents))}")
+    if presents:
+      print(f"\ntester present while silenced: {dict(Counter(presents))}")
   finally:
-    release(tester, result, baseline, step)
+    release(tester, result, baseline, step, programming)
 
   result["outcome"] = "radar silenced" if CRZ_INFO in stopped else "request accepted, CRZ_INFO kept running"
   return result
@@ -219,9 +253,11 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--addr", type=lambda x: int(x, 0), default=0x764, help="radar diagnostic address (default: 0x764)")
   parser.add_argument("--bus", type=int, default=0)
+  parser.add_argument("--method", choices=("programming", "comm-control"), default="programming",
+                      help="programming: hold the programming session. comm-control: UDS service 0x28")
   parser.add_argument("--baseline", type=float, default=10., help="seconds to measure before the test")
   parser.add_argument("--hold", type=float, default=30., help="seconds to keep the radar silent")
-  parser.add_argument("--out", help="result file (default: /data/tmp/radar_disable_<time>.json)")
+  parser.add_argument("--out", help="result file (default: /data/media/0/radar_disable_<time>.json)")
   args = parser.parse_args()
 
   try:
@@ -248,7 +284,8 @@ def main():
     panda.set_safety_mode(CarParams.SafetyModel.noOutput)
 
   print(f"\noutcome: {result['outcome']}")
-  out = args.out or f"/data/tmp/radar_disable_{time.strftime('%Y%m%d_%H%M%S')}.json"
+  # not /data/tmp, which is wiped on every boot
+  out = args.out or f"/data/media/0/radar_disable_{time.strftime('%Y%m%d_%H%M%S')}.json"
   try:
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, "w") as f:
